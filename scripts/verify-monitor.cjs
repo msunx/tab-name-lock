@@ -67,6 +67,104 @@ exports.verifyMonitor = async ({ context, popup, base, extensionId, artifactPath
   };
   let service = await mockNotifications();
 
+  const titleIs = async expected => {
+    await eventually(() => page.title(), expected);
+    await eventually(() => popup.evaluate(async id => (await chrome.tabs.get(id)).title, tabId), expected);
+  };
+
+  await check('标题状态：未配置不改名，A/B/未知与元素丢失、歧义实时切换', async () => {
+    await titleIs('发布状态演示');
+    await pick(); await save();
+    await titleIs('发布状态演示 ⏳');
+    await set('发布完成'); await titleIs('发布状态演示 ✅');
+    for (const text of ['其他状态', '']) {
+      await set(text); await titleIs('发布状态演示 ❓');
+    }
+    await set('发布中'); await titleIs('发布状态演示 ⏳');
+    await page.locator('#release-status').evaluate(element => { element.id = 'missing-status'; });
+    await titleIs('发布状态演示 ❓');
+    await page.locator('#missing-status').evaluate(element => { element.id = 'release-status'; });
+    await titleIs('发布状态演示 ⏳');
+    await page.locator('#release-status').evaluate(element => { element.after(element.cloneNode(true)); });
+    await titleIs('发布状态演示 ❓');
+    await page.locator('#release-status').last().evaluate(element => element.remove());
+    await titleIs('发布状态演示 ⏳');
+    await request('MONITOR_DELETE'); await titleIs('发布状态演示');
+  });
+
+  await check('标题状态：保留名称 Emoji，重新命名和网页替换标题不重复追加', async () => {
+    await request('SAVE_NAME', { name: '演示任务 ✅', emoji: '🚀' });
+    await pick(); await save(); await titleIs('🚀 演示任务 ✅ ⏳');
+    await set('发布完成'); await titleIs('🚀 演示任务 ✅ ✅');
+    await page.evaluate(() => { document.title = '网站自己的标题 ✅'; });
+    await titleIs('🚀 演示任务 ✅ ✅');
+    await request('SAVE_NAME', { name: '新任务', emoji: '🧪' }); await titleIs('🧪 新任务 ✅');
+    const saved = await popup.evaluate(async id => (await chrome.storage.session.get(`tab-name:${id}`))[`tab-name:${id}`], tabId);
+    assert.equal(saved.title, '🧪 新任务');
+    await request('CLEAR_NAME'); await titleIs('网站自己的标题 ✅ ✅');
+    await page.evaluate(() => { document.head.innerHTML = '<title>新网页标题</title>'; });
+    await titleIs('新网页标题 ✅');
+    await set('发布中'); await titleIs('新网页标题 ⏳');
+    await request('MONITOR_DELETE'); await titleIs('新网页标题');
+  });
+
+  await check('标题状态：首次 B 显示完成但不通知，暂停/继续/删除恢复最新标题', async () => {
+    await page.locator('#release-status').evaluate(element => { element.textContent = '发布完成'; });
+    await pick(); await save(); await titleIs('新网页标题 ✅');
+    assert.equal(await count(), 0);
+    await request('SAVE_NAME', { name: '已定名任务' }); await titleIs('已定名任务 ✅');
+    await request('MONITOR_PAUSE', { paused: true }); await titleIs('已定名任务');
+    await page.evaluate(() => { document.title = '暂停期间的标题'; });
+    await request('CLEAR_NAME'); await titleIs('暂停期间的标题');
+    await request('MONITOR_PAUSE', { paused: false }); await titleIs('暂停期间的标题 ✅');
+    assert.equal(await count(), 0);
+    await request('MONITOR_DELETE'); await titleIs('暂停期间的标题');
+    await page.evaluate(() => { document.title = '自由更新的标题'; });
+    await titleIs('自由更新的标题');
+  });
+
+  await check('标题状态：刷新、跨页缺失与 SPA 返回后重新检测，其他标签页不受影响', async () => {
+    await page.goto(fixture); await pick(); await save(); await titleIs('发布状态演示 ⏳');
+    await request('SAVE_NAME', { name: '持续任务' });
+    await page.reload(); await titleIs('持续任务 ⏳');
+    await page.goto(`${base}/beta`); await titleIs('持续任务 ❓');
+    await request('CLEAR_NAME'); await titleIs('网页 B ❓');
+    await page.goto(`${fixture}?initial=B`); await titleIs('发布状态演示 ✅');
+    assert.equal(await count(), 0);
+    await page.evaluate(() => { history.pushState({}, '', '#other'); document.getElementById('release-status').remove(); });
+    await titleIs('发布状态演示 ❓');
+    await page.goBack();
+    await eventually(() => page.url(), `${fixture}?initial=B`);
+    await page.locator('#release').evaluate(element => { element.innerHTML = '<span id="release-status">发布中</span>'; });
+    await titleIs('发布状态演示 ⏳');
+    const other = await context.newPage();
+    await other.goto(fixture);
+    assert.equal(await other.title(), '发布状态演示');
+    await other.close();
+    await request('MONITOR_DELETE'); await titleIs('发布状态演示');
+    await page.goto(fixture);
+    service = await mockNotifications();
+  });
+
+  await check('标题状态：通知发送尚未完成时仍显示最新页面状态', async () => {
+    await pick(); await save(); await titleIs('发布状态演示 ⏳');
+    await service.evaluate(() => {
+      chrome.notifications.create = () => new Promise(resolve => { globalThis.finishTitleNotice = resolve; });
+    });
+    try {
+      await set('发布完成'); await titleIs('发布状态演示 ✅');
+      await eventually(() => service.evaluate(() => typeof globalThis.finishTitleNotice), 'function');
+      await page.locator('#release-status').evaluate(element => { element.textContent = '发布中'; });
+      await titleIs('发布状态演示 ⏳');
+      assert.equal((await read()).lastText, '发布完成');
+    } finally {
+      await service.evaluate(() => { globalThis.finishTitleNotice?.('title-notice'); });
+      service = await mockNotifications();
+    }
+    await settled('发布中');
+    await request('MONITOR_DELETE'); await titleIs('发布状态演示');
+  });
+
   await verifyBark({ popup, page, tabId, artifactPath, check, eventually, request, read, count, set, pick, save, service });
 
   await check('监听：按标签页跟随新发布单、跨应用/域名与离开返回', async () => {

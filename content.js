@@ -5,6 +5,7 @@
   }
 
   let lockedTitle = null;
+  let statusEmoji = "";
   let lastAppliedTitle = null;
   let originalTitle = document.title;
   let requestNumber = 0;
@@ -17,21 +18,27 @@
   const rootObserver = new MutationObserver(refreshStructure);
   const headObserver = new MutationObserver(enforce);
 
+  function captureOriginalTitle() {
+    // Only our last complete title is synthetic; never strip emoji from a site's own title.
+    if (document.title !== lastAppliedTitle) originalTitle = document.title;
+  }
+
   function enforce() {
-    if (!enabled || lockedTitle === null) return;
+    if (!enabled) return;
     if (!chrome.runtime?.id) {
       unlock();
       return;
     }
-    const current = document.title;
-    if (current !== lockedTitle) {
-      if (current !== lastAppliedTitle) originalTitle = current;
+    captureOriginalTitle();
+    const base = lockedTitle ?? originalTitle;
+    const title = statusEmoji ? `${base}${base ? " " : ""}${statusEmoji}` : base;
+    if (document.title !== title) {
       if (!document.head && document.documentElement && document.contentType === "text/html") {
         document.documentElement.prepend(document.createElement("head"));
       }
-      document.title = lockedTitle;
-      lastAppliedTitle = lockedTitle;
+      document.title = title;
     }
+    lastAppliedTitle = title;
   }
 
   function refreshStructure() {
@@ -49,31 +56,46 @@
     enforce();
   }
 
-  function unlock() {
-    const wasLocked = lockedTitle !== null;
+  function release() {
+    const wasEnabled = enabled;
+    // Capture a site title written immediately before reset.
+    if (wasEnabled) captureOriginalTitle();
     enabled = false;
     documentObserver.disconnect();
     rootObserver.disconnect();
     headObserver.disconnect();
     observedRoot = null;
     observedHead = null;
-    // Capture a site title written immediately before reset.
-    if (wasLocked && document.title !== lockedTitle) originalTitle = document.title;
-    lockedTitle = null;
     lastAppliedTitle = null;
-    if (wasLocked) document.title = originalTitle;
+    if (wasEnabled) document.title = originalTitle;
   }
 
-  function apply(record) {
-    if (!record?.title) {
-      unlock();
+  function unlock() {
+    release();
+    lockedTitle = null;
+    statusEmoji = "";
+  }
+
+  function update() {
+    if (lockedTitle === null && !statusEmoji) {
+      release();
       return;
     }
-    if (lockedTitle === null || document.title !== lockedTitle) originalTitle = document.title;
-    lockedTitle = record.title;
     enabled = true;
     documentObserver.observe(document, { childList: true });
     refreshStructure();
+  }
+
+  function apply(record) {
+    lockedTitle = record?.title || null;
+    update();
+  }
+
+  function setMonitorStatus(status) {
+    const next = { running: "⏳", complete: "✅", unknown: "❓" }[status] || "";
+    if (next === statusEmoji) return;
+    statusEmoji = next;
+    update();
   }
 
   async function sync() {
@@ -103,6 +125,6 @@
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") sync();
   });
-  globalThis.__tabNameLock = { sync };
+  globalThis.__tabNameLock = { sync, setMonitorStatus };
   sync();
 })();

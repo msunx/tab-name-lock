@@ -73,8 +73,20 @@
     lastReport = "";
   }
 
+  function updateTitle(status = "waiting", text = "") {
+    let state = null;
+    if (record && !record.paused) {
+      state = "unknown";
+      if (status === "watching" && text === record.stateA) state = "running";
+      else if (status === "watching" && text === record.stateB) state = "complete";
+    }
+    globalThis.__tabNameLock?.setMonitorStatus(state);
+  }
+
   function report(status, values = [], reset = false) {
     if (!record || suspended || location.href !== record.activeUrl) return;
+    // Title reflects the current DOM immediately, even while notification delivery or retries are pending.
+    updateTitle(status, values.at(-1) || "");
     const signature = JSON.stringify({ status, values, reset });
     if (signature === lastReport) return;
     lastReport = signature;
@@ -98,7 +110,7 @@
 
   function changed(mutations = [], initial = false) {
     if (!record || record.paused || suspended) return;
-    if (location.href !== record.activeUrl) { stop(); void sync(); return; }
+    if (location.href !== record.activeUrl) { updateTitle(); stop(); void sync(); return; }
     const previous = target;
     const found = locate(record.locator);
     target = found.element;
@@ -136,7 +148,7 @@
   function apply(next) {
     const same = record?.version === next?.version && record?.epoch === next?.epoch;
     record = next;
-    if (!record || record.paused || record.activeUrl !== location.href || suspended) { stop(); return; }
+    if (!record || record.paused || record.activeUrl !== location.href || suspended) { updateTitle(); stop(); return; }
     if (same && observer) return;
     stop();
     if (!same) output = Promise.resolve();
@@ -158,7 +170,7 @@
       if (number !== requestNumber || suspended) return;
       if (!chrome.runtime?.id) { stop(); closeUI(); return; }
       // A transient worker/channel failure must not disconnect an otherwise working DOM observer.
-      if (record && location.href !== record.activeUrl) stop();
+      if (record && location.href !== record.activeUrl) { updateTitle(); stop(); }
       syncTimer = setTimeout(() => { syncTimer = null; void sync(); }, syncDelay);
       syncDelay = Math.min(syncDelay * 2, 5000);
     }
