@@ -25,12 +25,19 @@
           <button id="emojiApply" class="emoji-apply" type="button">使用</button>
         </div>
       </section>
-      <p id="hint">刷新、换网址都保留，关闭标签页后清除。</p>
+      <p id="hint">配置保存在本机，重新打开网址后可恢复。</p>
       <div class="actions">
         <button id="reset" class="secondary" type="button" disabled>恢复原标题</button><button id="save" type="submit" disabled>保存名称</button>
       </div>
     </form>
     <p id="status" class="status" role="status" aria-live="polite"></p>
+    <div id="savedConfigs" hidden>
+      <label for="savedConfig">恢复本机配置</label>
+      <div class="actions">
+        <select id="savedConfig"></select>
+        <button id="restoreConfig" class="secondary" type="button">恢复</button>
+      </div>
+    </div>
     <details id="monitor" class="monitor">
       <summary>状态监听<span id="monitorBadge">未配置</span></summary>
       <p id="monitorRule" class="monitor-rule" hidden></p>
@@ -63,7 +70,7 @@
       </form>
       <p id="barkStatus" class="status" role="status" aria-live="polite"></p>
       <div id="barkUpdateHelp" hidden>
-        <p class="settings-hint">重新加载会清除本次会话的名称和监听规则；已保存的 Bark 配置会保留。</p>
+        <p class="settings-hint">Bark 配置会保留。旧版只存于会话中的名称和监听规则需要重新设置。</p>
         <button id="barkOpenExtensions" type="button" class="secondary">打开扩展管理</button>
       </div>
       <p class="settings-hint settings-note">配置对所有监听标签页生效，保存在本机。仅发送自定义标签名和 A → B 状态，不附带网页地址。测试后需保存才会生效。</p>

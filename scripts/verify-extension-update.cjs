@@ -36,7 +36,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     assert.match(await popup.locator('#barkStatus').textContent(), /扩展后台尚未更新.*重新加载/);
     assert.equal(await popup.locator('#barkUrl').isDisabled(), true);
     assert.equal(await popup.locator('#barkUpdateHelp').isVisible(), true);
-    assert.match(await popup.locator('#barkUpdateHelp').textContent(), /清除本次会话的名称和监听规则/);
+    assert.match(await popup.locator('#barkUpdateHelp').textContent(), /旧版只存于会话中的名称和监听规则需要重新设置/);
     console.log('PASS 复现新版界面搭配旧版后台，并显示正确的重新加载提示');
     for (const scheme of ['light', 'dark']) {
       await popup.emulateMedia({ colorScheme: scheme });
@@ -48,6 +48,17 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
       await chrome.storage.local.set({ 'bark-notification-config': config });
       await chrome.storage.session.set({ 'update-verification-marker': true });
     }, saved);
+    const pageUrl = 'http://127.0.0.1/reload-verification';
+    await context.route(pageUrl, route => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>重新加载验收</title>' }));
+    const page = await context.newPage();
+    await page.goto(pageUrl);
+    await page.bringToFront();
+    const nameSaved = await popup.evaluate(async url => {
+      const tab = (await chrome.tabs.query({})).find(tab => tab.url === url);
+      return chrome.runtime.sendMessage({ type: 'SAVE_NAME', tabId: tab.id, name: '重载后恢复的名称', emoji: '📌' });
+    }, pageUrl);
+    assert.equal(nameSaved.ok, true);
+    await page.waitForFunction(() => document.title === '📌 重载后恢复的名称');
     const managementOpened = context.waitForEvent('page');
     await popup.locator('#barkOpenExtensions').click();
     const management = await managementOpened;
@@ -90,6 +101,15 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     await refreshed.waitForFunction(() => document.getElementById('barkStatus').textContent.includes('已清除 Bark 配置'));
     assert.equal(await refreshed.locator('#barkUrl').inputValue(), '');
     console.log('PASS 重新加载后设置恢复，Bark 配置保留，读写配置不依赖有效标签页');
+
+    await page.bringToFront();
+    await refreshed.reload();
+    await refreshed.locator('#restoreConfig').waitFor();
+    assert.equal(await refreshed.locator('#savedConfig option').textContent(), '📌 重载后恢复的名称');
+    await refreshed.locator('#restoreConfig').click();
+    await refreshed.locator('#status').filter({ hasText: '已恢复本机配置。' }).waitFor();
+    await page.waitForFunction(() => document.title === '📌 重载后恢复的名称');
+    console.log('PASS 重新加载后可在原标签页恢复本机保存的名称');
   } finally {
     await context?.close();
     fs.rmSync(fixture, { recursive: true, force: true });

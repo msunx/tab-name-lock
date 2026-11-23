@@ -1,29 +1,11 @@
 import { sendBarkNotification } from "./bark-background.js";
+import { isSupported, monitorKey as keyFor, nameKey, pickKey, saveTabConfig, serialise, tabConfigKeys } from "./tab-config.js";
 
-const PREFIX = "tab-monitor:";
-const PICK = "monitor-pick:";
 const NOTICE = "monitor-notice:";
-const queues = new Map();
-const keyFor = (tabId) => `${PREFIX}${tabId}`;
 const normalise = (value) => String(value ?? "").replace(/\s+/gu, " ").trim();
-
-function serialise(tabId, operation) {
-  const next = (queues.get(tabId) || Promise.resolve()).catch(() => {}).then(operation);
-  queues.set(tabId, next);
-  next.finally(() => { if (queues.get(tabId) === next) queues.delete(tabId); }).catch(() => {});
-  return next;
-}
 
 async function read(key) { return (await chrome.storage.session.get(key))[key] || null; }
 async function write(tabId, record) { await chrome.storage.session.set({ [keyFor(tabId)]: record }); }
-
-function supported(url) {
-  try {
-    const value = new URL(url);
-    return ["http:", "https:"].includes(value.protocol) && value.hostname !== "chromewebstore.google.com"
-      && !(value.hostname === "chrome.google.com" && value.pathname.startsWith("/webstore"));
-  } catch { return false; }
-}
 
 async function currentFrame(tabId) {
   const frame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 });
@@ -49,19 +31,19 @@ async function contact(tabId, message, inject = false) {
   catch (error) {
     if (!inject) throw error;
     const tab = await chrome.tabs.get(tabId);
-    if (tab.discarded || !supported(tab.url)) throw new Error("当前页面不能选择元素，请打开普通网页后重试。");
+    if (tab.discarded || !isSupported(tab.url)) throw new Error("当前页面不能选择元素，请打开普通网页后重试。");
     await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, files: ["content.js", "monitor-content.js"] });
     return chrome.tabs.sendMessage(tabId, message, { frameId: 0 });
   }
 }
 
-async function sync(tabId) {
-  await contact(tabId, { type: "MONITOR_SYNC" }).catch(() => {});
+export async function syncMonitor(tabId, inject = false) {
+  await contact(tabId, { type: "MONITOR_SYNC" }, inject).catch(() => {});
 }
 
 async function createNotice(tabId, record, test = false) {
   const tab = await chrome.tabs.get(tabId);
-  const name = await read(`tab-name:${tabId}`);
+  const name = await read(nameKey(tabId));
   const id = `tab-status-${crypto.randomUUID()}`;
   if (await chrome.notifications.getPermissionLevel() !== "granted") throw new Error("通知未获允许，请在 Chrome 和系统通知设置中开启通知。");
   await chrome.storage.session.set({ [`${NOTICE}${id}`]: { tabId, pageUrl: record?.pageUrl || tab.url } });
@@ -79,7 +61,7 @@ async function createNotice(tabId, record, test = false) {
 
 async function deliverNotifications(tabId, record) {
   const bark = async () => {
-    const name = await read(`tab-name:${tabId}`);
+    const name = await read(nameKey(tabId));
     // Only explicit user labels and configured states leave the browser, never the site's title or URL.
     return sendBarkNotification((name?.title || "标签定名").slice(0, 120), `${record.stateA} → ${record.stateB}`);
   };
@@ -109,12 +91,12 @@ async function handleContent(message, sender) {
     }
     if (message.type === "MONITOR_READ_OWN") return { record };
     if (message.type === "MONITOR_CANCEL_PICK") {
-      const draft = await read(`${PICK}${tabId}`);
-      if (draft?.token === message.token) await chrome.storage.session.remove(`${PICK}${tabId}`);
+      const draft = await read(pickKey(tabId));
+      if (draft?.token === message.token) await chrome.storage.session.remove(pickKey(tabId));
       return {};
     }
     if (message.type === "MONITOR_SAVE") {
-      const draft = await read(`${PICK}${tabId}`);
+      const draft = await read(pickKey(tabId));
       if (!draft || draft.token !== message.token || draft.documentId !== frame.documentId || draft.url !== frame.url || message.url !== frame.url
         || draft.baseVersion !== (record?.version || null)) throw new Error("配置已过期，请重新选择元素。");
       const stateA = normalise(message.stateA);
@@ -127,8 +109,8 @@ async function handleContent(message, sender) {
       record = { version: crypto.randomUUID(), epoch: crypto.randomUUID(), pageUrl: frame.url, activeUrl: frame.url, documentId: frame.documentId,
         locator: { selector: locator.selector, tag: locator.tag }, stateA, stateB, paused: false, lastText: normalise(message.text).slice(0, 10000),
         sequence: 0, status: "watching", triggerCount: 0, notificationError: "", lastTriggeredAt: null };
-      await write(tabId, record);
-      await chrome.storage.session.remove(`${PICK}${tabId}`);
+      await saveTabConfig(sender.tab, { monitor: record }, frame.url);
+      await chrome.storage.session.remove(pickKey(tabId));
       return { record };
     }
     if (message.type !== "MONITOR_OBSERVE") throw new Error("无法识别此操作。");
@@ -175,10 +157,11 @@ export async function handleMonitorMessage(message, sender) {
         try { align(record, await currentFrame(tabId)); } catch { /* Keep the rule while the tab loads. */ }
         if (JSON.stringify(record) !== previous) await write(tabId, record);
       }
-      return { record, supported: supported(tab.url) && !tab.discarded };
+      return { record, supported: isSupported(tab.url) && !tab.discarded };
     }
     if (message.type === "MONITOR_DELETE") {
-      await chrome.storage.session.remove([keyFor(tabId), `${PICK}${tabId}`]);
+      await saveTabConfig(tab, { monitor: null });
+      await chrome.storage.session.remove(pickKey(tabId));
       return { record: null };
     }
     if (message.type === "MONITOR_PAUSE") {
@@ -188,8 +171,8 @@ export async function handleMonitorMessage(message, sender) {
       record.sequence = 0;
       record.lastText = null;
       record.status = record.paused ? "paused" : "waiting";
-      await write(tabId, record);
-      await chrome.storage.session.remove(`${PICK}${tabId}`);
+      await saveTabConfig(tab, { monitor: record });
+      await chrome.storage.session.remove(pickKey(tabId));
       return { record };
     }
     if (message.type === "MONITOR_TEST") {
@@ -201,11 +184,11 @@ export async function handleMonitorMessage(message, sender) {
       return {};
     }
     if (message.type === "MONITOR_START_PICK") {
-      if (!supported(tab.url) || tab.discarded) throw new Error("请打开普通网页后选择元素。");
+      if (!isSupported(tab.url) || tab.discarded) throw new Error("请打开普通网页后选择元素。");
       if (message.edit && !record) throw new Error("当前没有监听规则。");
       const frame = await currentFrame(tabId);
       const draft = { token: crypto.randomUUID(), documentId: frame.documentId, url: frame.url, baseVersion: record?.version || null };
-      await chrome.storage.session.set({ [`${PICK}${tabId}`]: draft });
+      await chrome.storage.session.set({ [pickKey(tabId)]: draft });
       return { draft, record: message.edit ? record : null };
     }
     throw new Error("无法识别此操作。");
@@ -215,7 +198,7 @@ export async function handleMonitorMessage(message, sender) {
     if (!response?.ok) throw new Error(response?.error || "无法启动元素选择。");
     return {};
   }
-  if (["MONITOR_PAUSE", "MONITOR_DELETE"].includes(message.type)) await sync(tabId);
+  if (["MONITOR_PAUSE", "MONITOR_DELETE"].includes(message.type)) await syncMonitor(tabId);
   return result;
 }
 
@@ -229,10 +212,10 @@ async function navigated(details) {
       align(record, frame);
       await write(details.tabId, record);
     }
-    const draft = await read(`${PICK}${details.tabId}`);
-    if (draft && (draft.documentId !== frame.documentId || draft.url !== frame.url)) await chrome.storage.session.remove(`${PICK}${details.tabId}`);
+    const draft = await read(pickKey(details.tabId));
+    if (draft && (draft.documentId !== frame.documentId || draft.url !== frame.url)) await chrome.storage.session.remove(pickKey(details.tabId));
   });
-  await sync(details.tabId);
+  await syncMonitor(details.tabId);
 }
 
 for (const event of [chrome.webNavigation.onCommitted, chrome.webNavigation.onHistoryStateUpdated, chrome.webNavigation.onReferenceFragmentUpdated]) {
@@ -243,30 +226,30 @@ chrome.tabs.onRemoved.addListener(tabId => {
   serialise(tabId, async () => {
     const store = await chrome.storage.session.get(null);
     const notices = Object.keys(store).filter(key => key.startsWith(NOTICE) && store[key].tabId === tabId);
-    await chrome.storage.session.remove([keyFor(tabId), `${PICK}${tabId}`, ...notices]);
+    await chrome.storage.session.remove([...tabConfigKeys(tabId), pickKey(tabId), ...notices]);
     await Promise.all(notices.map(key => chrome.notifications.clear(key.slice(NOTICE.length)).catch(() => {})));
   }).catch(() => {});
 });
 
-chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
-  (async () => {
-    const record = await serialise(removedTabId, async () => {
-      const old = await read(keyFor(removedTabId));
-      await chrome.storage.session.remove([keyFor(removedTabId), `${PICK}${removedTabId}`]);
-      return old;
-    });
-    if (!record) return;
-    await serialise(addedTabId, async () => {
-      const frame = await currentFrame(addedTabId);
-      if (!await read(keyFor(addedTabId))) await write(addedTabId, align(record, frame));
-      const store = await chrome.storage.session.get(null);
-      for (const [key, value] of Object.entries(store)) if (key.startsWith(NOTICE) && value.tabId === removedTabId) {
-        await chrome.storage.session.set({ [key]: { ...value, tabId: addedTabId } });
-      }
-    });
-    await sync(addedTabId);
-  })().catch(() => {});
-});
+export function replaceTabState(addedTabId, removedTabId) {
+  return serialise(removedTabId, () => serialise(addedTabId, async () => {
+    const store = await chrome.storage.session.get(null);
+    const oldKeys = tabConfigKeys(removedTabId);
+    const newKeys = tabConfigKeys(addedTabId);
+    const transfer = {};
+    if (!newKeys.some(key => store[key])) {
+      oldKeys.forEach((key, index) => { if (store[key]) transfer[newKeys[index]] = store[key]; });
+    }
+    for (const [key, value] of Object.entries(store)) {
+      if (key.startsWith(NOTICE) && value.tabId === removedTabId) transfer[key] = { ...value, tabId: addedTabId };
+    }
+    if (Object.keys(transfer).length) {
+      await chrome.tabs.get(addedTabId);
+      await chrome.storage.session.set(transfer);
+    }
+    await chrome.storage.session.remove([...oldKeys, pickKey(removedTabId)]);
+  }));
+}
 
 export async function activateNotice(id) {
   const notice = await read(`${NOTICE}${id}`);

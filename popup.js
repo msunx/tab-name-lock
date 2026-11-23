@@ -1,7 +1,7 @@
 import { isSingleEmoji } from "./naming.js";
 import "./bark-settings.js";
 
-const ids = ["form", "name", "save", "reset", "status", "hint", "emojiToggle", "emojiPicker", "emojiGrid", "emojiCustom", "emojiApply", "emojiClear"];
+const ids = ["form", "name", "save", "reset", "status", "emojiToggle", "emojiPicker", "emojiGrid", "emojiCustom", "emojiApply", "emojiClear", "savedConfigs", "savedConfig", "restoreConfig"];
 const elements = Object.fromEntries(ids.map((id) => [id, document.getElementById(id)]));
 const choices = [
   ["🚀", "火箭"], ["💼", "公文包"], ["🛠️", "工具"], ["🧪", "实验"], ["📊", "图表"], ["📝", "笔记"], ["📚", "书籍"], ["💡", "灵感"],
@@ -52,6 +52,24 @@ function render() {
   elements.emojiApply.disabled = !editable;
   elements.emojiClear.disabled = !editable;
   elements.save.textContent = currentName ? "更新名称" : "保存名称";
+  elements.savedConfig.disabled = elements.restoreConfig.disabled = busy || monitorBusy;
+}
+
+function showSavedConfigs(configs = []) {
+  const time = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "short" });
+  elements.savedConfig.replaceChildren(...configs.map(({ key, title, stateA, stateB, paused, updatedAt }) => {
+    const parts = [title, stateA && `${stateA} → ${stateB}`, paused && "已暂停", configs.length > 1 && time.format(updatedAt)];
+    const label = parts.filter(Boolean).join(" · ");
+    return new Option(label, key);
+  }));
+  elements.savedConfigs.hidden = configs.length === 0;
+}
+
+function showTab(result) {
+  currentName = result.title;
+  selectedEmoji = result.emoji;
+  elements.name.value = result.name;
+  showSavedConfigs(result.savedConfigs);
 }
 
 function togglePicker(open) {
@@ -111,11 +129,10 @@ async function initialise() {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab?.id) throw new Error("未找到当前标签页。");
     tabId = tab.id;
+    if (tab.incognito) document.getElementById("hint").textContent = "无痕模式下，配置保留至标签页关闭。";
     const result = await request("INSPECT_TAB");
-    currentName = result.title;
-    selectedEmoji = result.emoji;
     supported = result.supported;
-    elements.name.value = result.name;
+    showTab(result);
     await inspectMonitor(true);
     if (!supported) status(currentName ? "名称仍保留；回到普通网页后自动生效。" : "Chrome 不允许扩展修改此页面的标题。", !currentName);
     render();
@@ -166,14 +183,15 @@ async function inspectMonitor(first = false) {
 }
 
 async function monitorAction(operation) {
-  if (monitorBusy || tabId === null) return;
+  if (busy || monitorBusy || tabId === null) return;
   monitorBusy = true;
   monitorElements.monitorStatus.textContent = "";
   monitorElements.monitorStatus.classList.remove("error");
   renderMonitor();
+  render();
   try { await operation(); }
   catch (error) { monitorElements.monitorStatus.textContent = error.message; monitorElements.monitorStatus.classList.add("error"); }
-  finally { monitorBusy = false; renderMonitor(); }
+  finally { monitorBusy = false; renderMonitor(); render(); }
 }
 
 monitorElements.monitorPick.addEventListener("click", () => monitorAction(async () => {
@@ -187,6 +205,7 @@ monitorElements.monitorPause.addEventListener("click", () => monitorAction(async
 monitorElements.monitorDelete.addEventListener("click", () => monitorAction(async () => {
   await request("MONITOR_DELETE");
   await inspectMonitor();
+  showSavedConfigs((await request("INSPECT_TAB")).savedConfigs);
 }));
 monitorElements.monitorTest.addEventListener("click", () => monitorAction(async () => {
   await request("MONITOR_TEST");
@@ -224,9 +243,7 @@ elements.form.addEventListener("submit", async (event) => {
   render();
   try {
     const result = await request("SAVE_NAME", { name: elements.name.value, emoji: selectedEmoji });
-    currentName = result.title;
-    selectedEmoji = result.emoji;
-    elements.name.value = result.name;
+    showTab(result);
     status(result.applied ? "已保存，刷新或换网址都保留。" : "名称已保存；普通网页加载完成后生效。");
   } catch (error) {
     status(error.message, true);
@@ -242,11 +259,26 @@ elements.reset.addEventListener("click", async () => {
   togglePicker(false);
   render();
   try {
-    await request("CLEAR_NAME");
-    currentName = "";
-    selectedEmoji = "";
-    elements.name.value = "";
+    showTab(await request("CLEAR_NAME"));
     status("已恢复网页原标题。");
+  } catch (error) {
+    status(error.message, true);
+  } finally {
+    busy = false;
+    render();
+  }
+});
+
+elements.restoreConfig.addEventListener("click", async () => {
+  if (busy || monitorBusy || !elements.savedConfig.value) return;
+  busy = true;
+  render();
+  try {
+    const result = await request("RESTORE_TAB_CONFIG", { key: elements.savedConfig.value });
+    showTab(result);
+    supported = result.supported;
+    await inspectMonitor(true);
+    status("已恢复本机配置。");
   } catch (error) {
     status(error.message, true);
   } finally {

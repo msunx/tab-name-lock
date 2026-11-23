@@ -11,11 +11,13 @@ const artifactPath = process.env.QA_OUTPUT || path.join(extensionPath, 'artifact
 fs.mkdirSync(artifactPath, { recursive: true });
 const results = [];
 const errors = [];
+let restarted = false;
 const server = http.createServer((request, response) => {
   const title = request.url.startsWith('/beta') ? '网页 B' : '网页 A';
   response.setHeader('Content-Type', 'text/html; charset=utf-8');
   if (request.url.startsWith('/monitor-fixture')) {
-    const value = new URL(request.url, 'http://localhost').searchParams.get('initial') === 'B' ? '发布完成' : '发布中';
+    const params = new URL(request.url, 'http://localhost').searchParams;
+    const value = params.get('initial') === 'B' || (restarted && params.has('restart')) ? '发布完成' : '发布中';
     response.end(`<!doctype html><meta charset="utf-8"><title>发布状态演示</title><style>body{font:16px sans-serif;padding:70px 30px} #release{padding:14px;width:240px;border:1px solid #ccc}</style>
       <h1>演示发布任务</h1><div id="release"><span id="release-status">${value}</span></div><p id="other">其他内容</p>`);
     return;
@@ -105,10 +107,18 @@ async function check(name, operation) {
     const title = (page) => page.title();
     const chromeTitle = tabId => worker.evaluate(async id => (await chrome.tabs.get(id)).title, tabId);
 
-    const reopenPopup = async () => {
-      await first.bringToFront();
-      await popup.reload();
-      await eventually(() => popup.locator('#name').isEnabled(), true);
+    const reopenPopup = async (page = first, panel = popup) => {
+      await page.bringToFront();
+      const moved = await panel.evaluate(async () => {
+        const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        const own = await chrome.tabs.getCurrent();
+        if (active.windowId === own.windowId) return false;
+        await chrome.tabs.move(active.id, { windowId: own.windowId, index: -1 });
+        return true;
+      });
+      if (moved) await page.bringToFront();
+      await panel.reload();
+      await eventually(() => panel.locator('#name').isEnabled(), true);
     };
     await check('选择 Emoji 前缀并保存到原生标签标题', async () => {
       await popup.locator('#name').fill('生产环境 · 订单');
@@ -371,40 +381,95 @@ async function check(name, operation) {
       await name(secondId, '待关闭的名称');
     });
 
-    await check('关闭后记录清除，同网址新标签页不继承', async () => {
+    await check('关闭标签后清理会话，同网址新标签可手动恢复', async () => {
       await second.close();
       await eventually(() => worker.evaluate(async id => (await chrome.storage.session.get(`tab-name:${id}`))[`tab-name:${id}`] || null, secondId), null);
       const reopened = await context.newPage();
       await reopened.goto(`${base}/alpha`);
       assert.equal(await title(reopened), '网页 A');
+      await reopenPopup(reopened);
+      assert.deepEqual(await popup.locator('#savedConfig option').allTextContents(), ['待关闭的名称']);
+      await popup.locator('#restoreConfig').click();
+      await eventually(() => title(reopened), '待关闭的名称');
+      await popup.locator('#savedConfigs').waitFor({ state: 'hidden' });
+      await reopened.close();
     });
 
-    await check('整个窗口关闭后清理其中所有名称', async () => {
+    await check('关闭窗口后同网址配置可分别恢复，清除名称同步删除本机记录', async () => {
       const ids = (await worker.evaluate(id => chrome.tabs.query({ windowId: id }), secondWindow.id)).map(tab => tab.id);
       await worker.evaluate(id => chrome.windows.remove(id), secondWindow.id);
       await eventually(() => worker.evaluate(async ids => {
         const store = await chrome.storage.session.get(null);
         return ids.some(id => Boolean(store[`tab-name:${id}`]));
       }, ids), false);
+      const page = await context.newPage();
+      await page.goto(`${base}/alpha?other`);
+      await reopenPopup(page);
+      assert.equal(await popup.locator('#savedConfigs').isVisible(), false);
+      await page.goto(`${base}/alpha`);
+      await reopenPopup(page);
+      const options = await popup.locator('#savedConfig option').allTextContents();
+      assert.deepEqual(options.map(label => label.split(' · ')[0]).sort(), ['窗口 A 独立名称', '窗口 B 独立名称', '待关闭的名称'].sort());
+      await popup.locator('#savedConfig').selectOption({ label: options.find(label => label.startsWith('窗口 B 独立名称')) });
+      await popup.locator('#restoreConfig').click();
+      await eventually(() => title(page), '窗口 B 独立名称');
+      await popup.locator('#reset').click();
+      await eventually(() => title(page), '网页 A');
+      await eventually(async () => (await popup.locator('#savedConfig option').allTextContents()).map(label => label.split(' · ')[0]).sort(), ['窗口 A 独立名称', '待关闭的名称'].sort());
+      await page.close();
     });
 
     await verifyMonitor({ context, popup, base, extensionId, artifactPath, check, eventually });
 
-    await check('浏览器重启清除标签规则，但保留本机 Bark 配置', async () => {
-      const remaining = await context.newPage();
-      await remaining.goto(`${base}/alpha?restart`);
-      const id = await getTabId(remaining);
-      await name(id, '不应留到下次');
+    await check('浏览器重启后恢复名称与暂停规则，监听从页面当前状态开始', async () => {
+      const url = `${base}/monitor-fixture?restart`;
+      const id = await popup.evaluate(async url => (await chrome.tabs.query({})).find(tab => tab.url === url).id, url);
+      await name(id, '🚀 重启验证');
+      await popup.evaluate(async tabId => {
+        const response = await chrome.runtime.sendMessage({ type: 'MONITOR_PAUSE', paused: true, tabId });
+        if (!response.ok) throw new Error(response.error);
+      }, id);
       const barkConfig = { url: 'https://push.example.test/restart-key', enabled: false };
       assert.equal((await popup.evaluate(config => chrome.runtime.sendMessage({ type: 'BARK_SAVE', ...config }), barkConfig)).ok, true);
       await context.close();
+      restarted = true;
       context = await launch();
       const nextWorker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
       assert.deepEqual(await nextWorker.evaluate(() => chrome.storage.session.get(null)), {});
       assert.deepEqual(await nextWorker.evaluate(async () => (await chrome.storage.local.get('bark-notification-config'))['bark-notification-config']), barkConfig);
       const page = await context.newPage();
-      await page.goto(`${base}/alpha?restart`);
-      assert.equal(await title(page), '网页 A');
+      await page.goto(url);
+      assert.equal(await title(page), '发布状态演示');
+      const panel = await context.newPage();
+      await panel.goto(`chrome-extension://${extensionId}/popup.html`);
+      await reopenPopup(page, panel);
+      assert.match(await panel.locator('#savedConfig option').textContent(), /🚀 重启验证 · 发布中 → 发布完成 · 已暂停/);
+      await panel.locator('#restoreConfig').click();
+      await eventually(() => title(page), '🚀 重启验证');
+      await eventually(() => panel.locator('#monitorBadge').textContent(), '已暂停');
+      await panel.locator('#monitorPause').click();
+      await eventually(() => title(page), '🚀 重启验证 ✅');
+      const read = () => panel.evaluate(async url => {
+        const tab = (await chrome.tabs.query({})).find(tab => tab.url === url);
+        const key = `tab-monitor:${tab.id}`;
+        return (await chrome.storage.session.get(key))[key] || null;
+      }, url);
+      await eventually(async () => (await read())?.lastText, '发布完成');
+      assert.equal((await read()).triggerCount, 0);
+      await nextWorker.evaluate(() => {
+        chrome.notifications.getPermissionLevel = async () => 'granted';
+        chrome.notifications.create = async id => id;
+      });
+      await page.locator('#release-status').evaluate(element => { element.textContent = '发布中'; });
+      await eventually(async () => (await read())?.lastText, '发布中');
+      await page.locator('#release-status').evaluate(element => { element.textContent = '发布完成'; });
+      await eventually(async () => (await read())?.triggerCount, 1);
+      await panel.locator('#monitorDelete').click();
+      await eventually(read, null);
+      await panel.locator('#reset').click();
+      await eventually(() => title(page), '发布状态演示');
+      await reopenPopup(page, panel);
+      assert.equal(await panel.locator('#savedConfigs').isVisible(), false);
     });
     console.log(JSON.stringify({ passed: results.filter(item => item.result === 'PASS').length, skipped: results.filter(item => item.result === 'SKIP').length, errors }));
   } finally {

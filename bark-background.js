@@ -1,7 +1,6 @@
+import { localStorageReady } from "./tab-config.js";
+
 const CONFIG_KEY = "bark-notification-config";
-const accessReady = chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
-// Read access is restricted before credentials are loaded or written. Never expose the config to content scripts.
-accessReady.catch(() => {});
 let changes = Promise.resolve();
 class BarkRequestError extends Error {}
 
@@ -21,13 +20,13 @@ function parseUrl(value) {
 }
 
 async function readConfig() {
-  await accessReady;
+  await localStorageReady;
   await changes;
   return (await chrome.storage.local.get(CONFIG_KEY))[CONFIG_KEY] || { url: "", enabled: false };
 }
 
 function changeConfig(operation) {
-  const next = changes.then(async () => { await accessReady; return operation(); });
+  const next = changes.then(async () => { await localStorageReady; return operation(); });
   changes = next.catch(() => {});
   return next;
 }
