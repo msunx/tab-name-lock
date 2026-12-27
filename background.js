@@ -26,7 +26,7 @@ async function contact(tabId, allowInjection = true) {
     try {
       const tab = await chrome.tabs.get(tabId);
       if (tab.discarded || !isSupported(tab.url)) return null;
-      await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, files: ["content.js"], injectImmediately: true });
+      await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, files: ["content.js", "selection-link.js"], injectImmediately: true });
       return await chrome.tabs.sendMessage(tabId, { type: "SYNC_NAME" }, { frameId: 0 });
     } catch {
       // Navigation, browser-protected pages and a just-closed tab are expected here.
@@ -63,7 +63,16 @@ function fromPopup(sender) {
   return sender.id === chrome.runtime.id && sender.url === chrome.runtime.getURL("popup.html");
 }
 
+async function openSelectedLink(message, sender) {
+  if (sender.id !== chrome.runtime.id || !sender.tab?.active || sender.frameId !== 0 || !isSupported(sender.url)) throw new Error("无法识别当前网页。");
+  // Only accept the canonical HTTP(S) address sent by the content script.
+  const url = new URL(message.url);
+  if (url.href !== message.url || !["http:", "https:"].includes(url.protocol)) throw new Error("网址无效。");
+  await chrome.tabs.create({ url: url.href, windowId: sender.tab.windowId, active: true });
+}
+
 async function handleMessage(message, sender) {
+  if (message?.type === "OPEN_SELECTED_LINK") return openSelectedLink(message, sender);
   if (message?.type?.startsWith("BARK_")) return handleBarkMessage(message, sender);
   if (message?.type?.startsWith("MONITOR_")) return handleMonitorMessage(message, sender);
   if (message?.type === "READ_OWN_NAME") {

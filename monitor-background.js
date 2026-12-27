@@ -32,7 +32,7 @@ async function contact(tabId, message, inject = false) {
     if (!inject) throw error;
     const tab = await chrome.tabs.get(tabId);
     if (tab.discarded || !isSupported(tab.url)) throw new Error("当前页面不能选择元素，请打开普通网页后重试。");
-    await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, files: ["content.js", "monitor-content.js"] });
+    await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, files: ["content.js", "monitor-content.js", "selection-link.js"] });
     return chrome.tabs.sendMessage(tabId, message, { frameId: 0 });
   }
 }

@@ -419,6 +419,76 @@ async function check(name, operation) {
       await page.close();
     });
 
+    const linkPage = await context.newPage();
+    const sourceUrl = `${base}/alpha?selection`;
+    await linkPage.goto(sourceUrl);
+    const linkButton = linkPage.locator('[data-tab-link-ui]');
+    const selectText = async (text, corner = false) => {
+      const { left, right, y } = await linkPage.evaluate(({ text, corner }) => {
+        const line = document.createElement('span');
+        line.style.cssText = 'position:fixed; white-space:pre; font:16px/24px monospace;' + (corner ? 'right:2px;bottom:2px' : 'left:32px;top:48px');
+        line.textContent = text;
+        document.body.replaceChildren(line);
+        const rect = line.getBoundingClientRect();
+        return { left: rect.left + 1, right: rect.right - 1, y: rect.top + rect.height / 2 };
+      }, { text, corner });
+      await linkPage.mouse.move(left, y);
+      await linkPage.mouse.down();
+      await linkPage.mouse.move(right, y, { steps: 5 });
+      await linkPage.mouse.up();
+      assert.equal(await linkPage.evaluate(() => getSelection().toString()), text);
+      return { x: right, y };
+    };
+
+    await check('选中完整 HTTP(S) 网址才显示按钮，按 Esc、取消选区或点击别处收起', async () => {
+      for (const value of ['example.com', '详见 https://example.com', 'https://a.test https://b.test', 'https://', 'http:///a.test', 'https://a.test:99999', 'javascript:void(0)', 'ftp://a.test']) {
+        await selectText(value);
+        assert.equal(await linkButton.count(), 0, value);
+      }
+      const text = '  HTTPS://example.test/path?q=1#section  ';
+      const end = await selectText(text);
+      const box = await linkButton.boundingBox();
+      assert.ok(box && Math.abs(box.x - end.x) < 24 && Math.abs(box.y - end.y) < 24);
+      await linkPage.keyboard.press('Escape');
+      assert.equal(await linkButton.count(), 0);
+      assert.equal(await linkPage.evaluate(() => getSelection().toString()), text);
+      await selectText(text);
+      await linkButton.waitFor();
+      await linkPage.evaluate(() => getSelection().removeAllRanges());
+      await linkButton.waitFor({ state: 'detached' });
+      await selectText(text);
+      await linkButton.waitFor();
+      await linkPage.evaluate(() => document.addEventListener('mousedown', event => event.preventDefault(), { once: true }));
+      await linkPage.mouse.click(5, 5);
+      assert.equal(await linkButton.count(), 0);
+      assert.equal(await linkPage.evaluate(() => getSelection().toString()), text);
+    });
+
+    await check('靠近视口边缘仍可点击，在原窗口新建并激活一个标签页打开完整网址', async () => {
+      const target = `${base}/beta?q=abc%20def&n=2#part`;
+      const windows = () => popup.evaluate(() => chrome.windows.getAll({ populate: true }));
+      const before = await windows();
+      const source = before.find(win => win.tabs.some(tab => tab.url === sourceUrl));
+      const end = await selectText(target, true);
+      const box = await linkButton.boundingBox();
+      assert.ok(box && box.x >= 0 && box.y >= 0 && box.x + box.width < end.x && box.y + box.height < end.y);
+      assert.deepEqual((await windows()).map(win => win.tabs.length), before.map(win => win.tabs.length));
+      const [destination] = await Promise.all([context.waitForEvent('page', { timeout: 5000 }), linkButton.click()]);
+      await destination.waitForURL(target);
+      assert.equal(await destination.title(), '网页 B');
+      const after = await windows();
+      assert.equal(after.length, before.length);
+      const tabs = after.find(win => win.id === source.id).tabs;
+      assert.equal(tabs.length, source.tabs.length + 1);
+      const added = tabs.filter(tab => !source.tabs.some(previous => previous.id === tab.id));
+      assert.deepEqual(added.map(tab => tab.url), [target]);
+      assert.equal(added[0].active, true);
+      assert.equal(linkPage.url(), sourceUrl);
+      assert.equal(await linkButton.count(), 0);
+      await destination.close();
+    });
+    await linkPage.close();
+
     await verifyMonitor({ context, popup, base, extensionId, artifactPath, check, eventually });
 
     await check('浏览器重启后恢复名称与暂停规则，监听从页面当前状态开始', async () => {
